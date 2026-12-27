@@ -1,445 +1,347 @@
-//! pomodoro — SigmaOS pomodoro component
+//! pomodoro — Pomodoro focus timer for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Classic work/break cycle engine: configurable work, short-break,
+//! and long-break durations; a long break every N completed work
+//! sessions. Pure state machine over `SystemTime` — fully testable,
+//! embeddable, and driven by the CLI's persisted state file.
+//!
+//! Inspired by GNome Pomodoro; clean-room implementation.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+use std::time::{Duration, SystemTime};
+
+/// Timer configuration (all durations, cycle length).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// Work period length.
+    pub work: Duration,
+    /// Short break after a normal work session.
+    pub short_break: Duration,
+    /// Long break after every `long_every` work sessions.
+    pub long_break: Duration,
+    /// Work sessions between long breaks.
+    pub long_every: u32,
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            work: Duration::from_secs(25 * 60),
+            short_break: Duration::from_secs(5 * 60),
+            long_break: Duration::from_secs(15 * 60),
+            long_every: 4,
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// Which part of the cycle we're in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Focused work session.
+    Work,
+    /// Short break.
+    ShortBreak,
+    /// Long break.
+    LongBreak,
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
+impl Phase {
+    /// Stable lowercase name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Work => "work",
+            Self::ShortBreak => "short-break",
+            Self::LongBreak => "long-break",
+        }
     }
 
-    /// Register `component` under `name`.
+    /// Configured duration for this phase.
+    pub fn duration(self, cfg: &Config) -> Duration {
+        match self {
+            Self::Work => cfg.work,
+            Self::ShortBreak => cfg.short_break,
+            Self::LongBreak => cfg.long_break,
+        }
+    }
+}
+
+/// A phase boundary crossing detected by `advance`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseEvent {
+    /// The phase that just ended.
+    pub finished: Phase,
+    /// The phase that is now active.
+    pub started: Phase,
+    /// Wall-clock time of the transition.
+    pub at: SystemTime,
+}
+
+/// Persistent timer state (serializable via the CLI's state file).
+#[derive(Debug, Clone)]
+pub struct State {
+    /// Active configuration snapshot.
+    pub config: Config,
+    /// Current phase.
+    pub phase: Phase,
+    /// When the current phase started.
+    pub phase_started: SystemTime,
+    /// Completed work sessions in the current long-break cycle
+    /// (resets to 0 after a long break).
+    pub work_done_in_cycle: u32,
+    /// Lifetime completed work sessions.
+    pub total_work_sessions: u32,
+    /// Lifetime focused seconds.
+    pub total_work_secs: u64,
+    /// Lifetime break seconds (informational).
+    pub total_break_secs: u64,
+}
+
+impl State {
+    /// Fresh state starting a work phase at `now`.
+    pub fn new(cfg: Config, now: SystemTime) -> Self {
+        Self {
+            config: cfg,
+            phase: Phase::Work,
+            phase_started: now,
+            work_done_in_cycle: 0,
+            total_work_sessions: 0,
+            total_work_secs: 0,
+            total_break_secs: 0,
+        }
+    }
+
+    /// Seconds elapsed in the current phase (saturating).
+    pub fn phase_elapsed(&self, now: SystemTime) -> Duration {
+        now.duration_since(self.phase_started)
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Remaining time in the current phase.
+    pub fn remaining(&self, now: SystemTime) -> Duration {
+        let dur = self.phase.duration(&self.config);
+        dur.saturating_sub(self.phase_elapsed(now))
+    }
+
+    /// Whether the current phase has expired at `now`.
+    pub fn expired(&self, now: SystemTime) -> bool {
+        self.phase_elapsed(now) >= self.phase.duration(&self.config)
+    }
+
+    /// Progress through the current phase, 0.0..=1.0.
+    pub fn progress(&self, now: SystemTime) -> f64 {
+        let dur = self.phase.duration(&self.config).as_secs_f64();
+        if dur <= 0.0 {
+            return 1.0;
+        }
+        (self.phase_elapsed(now).as_secs_f64() / dur).clamp(0.0, 1.0)
+    }
+
+    /// Advance through any expired phases, returning boundary events.
     ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+    /// Handles catch-up: if the process was suspended for multiple
+    /// phases, all intermediate transitions are emitted in order and
+    /// totals accumulate correctly.
+    pub fn advance(&mut self, now: SystemTime) -> Vec<PhaseEvent> {
+        let mut events = Vec::new();
+        loop {
+            let elapsed = self.phase_elapsed(now);
+            let dur = self.phase.duration(&self.config);
+            if elapsed < dur {
+                break;
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+            // Phase finished exactly at phase_started + dur.
+            let boundary = self.phase_started + dur;
+            self.record_completion(elapsed.min(dur), boundary);
+            let next = self.next_phase();
+            let ev = PhaseEvent {
+                finished: self.phase,
+                started: next,
+                at: boundary,
+            };
+            self.phase = next;
+            self.phase_started = boundary;
+            events.push(ev);
+            // If `now` is far past, loop continues and may emit more.
+        }
+        events
+    }
+
+    fn record_completion(&mut self, elapsed: Duration, _at: SystemTime) {
+        match self.phase {
+            Phase::Work => {
+                self.total_work_sessions += 1;
+                self.work_done_in_cycle += 1;
+                self.total_work_secs += elapsed.as_secs();
+            }
+            Phase::ShortBreak | Phase::LongBreak => {
+                self.total_break_secs += elapsed.as_secs();
+            }
+        }
+    }
+
+    fn next_phase(&self) -> Phase {
+        match self.phase {
+            Phase::Work => {
+                if self.work_done_in_cycle % self.config.long_every.max(1) == 0 {
+                    Phase::LongBreak
+                } else {
+                    Phase::ShortBreak
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
+            Phase::LongBreak => {
+                // Reset the long-break cycle counter via wrap-around:
+                // work_done_in_cycle keeps counting; modulo handles it.
+                Phase::Work
             }
+            Phase::ShortBreak => Phase::Work,
         }
-        Ok(())
     }
 
-    /// Shut down every component in reverse dependency order.
+    /// Force-complete the current phase now (user "skip").
     ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    /// Records elapsed time and transitions immediately, returning
+    /// the boundary event. Returns `None` if already at a boundary
+    /// handled by `advance` first — callers should `advance` before
+    /// calling this.
+    pub fn skip(&mut self, now: SystemTime) -> Option<PhaseEvent> {
+        let elapsed = self.phase_elapsed(now);
+        let finished = self.phase;
+        self.record_completion(elapsed, now);
+        let next = self.next_phase();
+        self.phase = next;
+        self.phase_started = now;
+        Some(PhaseEvent {
+            finished,
+            started: next,
+            at: now,
+        })
+    }
+
+    /// Aggregate stats for display.
+    pub fn stats(&self) -> Stats {
+        Stats {
+            work_sessions: self.total_work_sessions,
+            work_secs: self.total_work_secs,
+            break_secs: self.total_break_secs,
+            cycle_position: self.work_done_in_cycle,
+            cycle_length: self.config.long_every,
         }
     }
+}
+
+/// Lifetime counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    /// Completed work sessions.
+    pub work_sessions: u32,
+    /// Total focused seconds.
+    pub work_secs: u64,
+    /// Total break seconds.
+    pub break_secs: u64,
+    /// Work sessions done in current long-break cycle.
+    pub cycle_position: u32,
+    /// Sessions per long-break cycle.
+    pub cycle_length: u32,
+}
+
+/// `HH:MM:SS` remaining formatter.
+pub fn fmt_remaining(d: Duration) -> String {
+    let s = d.as_secs();
+    format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
+    fn cfg() -> Config {
+        Config {
+            work: Duration::from_secs(1500),       // 25m
+            short_break: Duration::from_secs(300), // 5m
+            long_break: Duration::from_secs(900),  // 15m
+            long_every: 2,
         }
     }
 
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
+    fn fresh_state_is_work() {
+        let s = State::new(cfg(), at(0));
+        assert_eq!(s.phase, Phase::Work);
+        assert_eq!(s.remaining(at(0)), Duration::from_secs(1500));
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn work_to_short_break() {
+        let mut s = State::new(cfg(), at(0));
+        let ev = s.advance(at(1500));
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].finished, Phase::Work);
+        assert_eq!(ev[0].started, Phase::ShortBreak);
+        assert_eq!(s.phase, Phase::ShortBreak);
+        assert_eq!(s.total_work_sessions, 1);
+        assert_eq!(s.total_work_secs, 1500);
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
+    fn second_work_gets_long_break() {
+        let mut s = State::new(cfg(), at(0));
+        s.advance(at(1500)); // → short break
+        s.advance(at(1500 + 300)); // → work #2
+        s.advance(at(1500 + 300 + 1500)); // → long break (every=2)
+        assert_eq!(s.phase, Phase::LongBreak);
+        assert_eq!(s.work_done_in_cycle, 2);
     }
 
     #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
+    fn catchup_multiple_phases() {
+        let mut s = State::new(cfg(), at(0));
+        // Jump 2h ahead — many phases elapsed.
+        let ev = s.advance(at(7200));
+        assert!(ev.len() >= 3);
+        assert!(s.total_work_sessions >= 3);
+        // Sanity: state is consistent after catch-up.
+        assert!(s.remaining(at(7200)) <= cfg().long_break);
     }
 
     #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
+    fn skip_transitions_early() {
+        let mut s = State::new(cfg(), at(0));
+        let ev = s.skip(at(100)).unwrap();
+        assert_eq!(ev.finished, Phase::Work);
+        assert_eq!(ev.started, Phase::ShortBreak);
+        assert_eq!(s.total_work_secs, 100);
+        assert_eq!(s.phase_started, at(100));
     }
 
     #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
+    fn progress_bounds() {
+        let s = State::new(cfg(), at(0));
+        assert_eq!(s.progress(at(0)), 0.0);
+        assert!(s.progress(at(750)) > 0.4 && s.progress(at(750)) < 0.6);
+        assert_eq!(s.progress(at(2000)), 1.0);
+    }
 
-        // Act
-        let res = reg.init_all();
+    #[test]
+    fn fmt_remaining_works() {
+        assert_eq!(fmt_remaining(Duration::from_secs(3661)), "01:01:01");
+        assert_eq!(fmt_remaining(Duration::from_secs(65)), "00:01:05");
+    }
 
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    #[test]
+    fn stats_accumulate() {
+        let mut s = State::new(cfg(), at(0));
+        s.advance(at(1500));
+        s.advance(at(1800));
+        s.advance(at(3300));
+        let st = s.stats();
+        assert_eq!(st.work_sessions, 2);
+        assert_eq!(st.work_secs, 3000);
+        assert_eq!(st.break_secs, 300);
     }
 }

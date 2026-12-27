@@ -1,17 +1,17 @@
 [component]
-name = "pomodoro"
+name = "SigmaOS-pomodoro"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS pomodoro component"
-upstream = []
+description = "Pomodoro focus timer — work/break cycles, stats, JSON output"
+upstream = ["GNOME Pomodoro — inspiration; clean-room implementation"]
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-pomodoro", "pomodoro_timer"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "16 tests (8 unit + 8 CLI); live start/skip/stats cycle verified; clippy -D warnings clean"
+next_milestone = "Desktop notifications, state locking, per-task stats"
