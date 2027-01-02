@@ -1,0 +1,1 @@
+**SigmaOS-pomodoro** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-pomodoro) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-pomodoro/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
