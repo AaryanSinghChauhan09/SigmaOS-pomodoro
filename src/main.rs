@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-pomodoro — Pomodoro focus timer CLI.
 
 use std::path::PathBuf;
