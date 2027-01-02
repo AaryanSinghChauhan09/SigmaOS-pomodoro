@@ -1,6 +1,7 @@
 ## SigmaOS-pomodoro
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-pomodoro — Development Plan
 - [pomodoro_Wiki](pomodoro_Wiki.md) — SigmaOS-pomodoro Component Wiki
 
 ## Fleet
